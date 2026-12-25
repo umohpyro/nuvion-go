@@ -1,8 +1,14 @@
 # Nuvion for Go
 
-> **Unofficial** project, not endorsed by Nuvion. Not released yet: there is no tag and no licence.
+> **Unofficial** project, not endorsed by Nuvion.
 
 Go client for the [Nuvion API](https://docs.nuvion.co). Standard library only, Go 1.23 or later.
+
+```sh
+go get github.com/umohpyro/nuvion-go
+```
+
+The import name is `nuvion`: `import nuvion "github.com/umohpyro/nuvion-go"`.
 
 ```go
 client, err := nuvion.New(nuvion.Config{
@@ -77,3 +83,7 @@ NUVION_API_KEY=<sandbox secret key> go run ./internal/smoke
 
 Not exercised against the sandbox: entity create and update, submit for review, document upload, RFI respond, card
 writes, the card funding account and the Interac funding session update.
+
+## Licence
+
+[MIT](LICENSE)
