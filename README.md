@@ -1,90 +1,79 @@
 # Nuvion for Go
 
-> **Status: not built yet.** This repository holds the plan and the rules. There is no installable package. It is an **unofficial** project and is not endorsed by Nuvion.
+> **Unofficial** project, not endorsed by Nuvion. Not released yet: there is no tag and no licence.
 
-Go client for the Nuvion API. It covers the same API as the other Nuvion SDKs, with the conventions of Go developers.
-
-## Package
-
-- **Name:** `github.com/umohpyro/nuvion-go` (a Go module is its repository path)
-- **Runtime:** Go 1.22 or later, standard library only.
-- **Install (once published):** `go get github.com/umohpyro/nuvion-go`
-
-## What it will look like
-
-A sketch of the shape, **not working code yet**:
+Go client for the [Nuvion API](https://docs.nuvion.co). Standard library only, Go 1.23 or later.
 
 ```go
 client, err := nuvion.New(nuvion.Config{
-    APIKey:      os.Getenv("NUVION_API_KEY"), // a secret key
-    Environment: nuvion.Sandbox,              // required: Sandbox or Production
+	APIKey:      os.Getenv("NUVION_API_KEY"), // a secret key
+	Environment: nuvion.Sandbox,              // required: Sandbox or Production
 })
-
-quote, err := client.FXQuotes.Create(ctx, &nuvion.FXQuoteParams{
-    AccountID: accountID, FromCurrency: "GBP", ToCurrency: "EUR", AmountFrom: 1000,
-})
+if err != nil {
+	log.Fatal(err)
+}
+for account, err := range client.Accounts.All(ctx, nil) {
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(account.Currency, account.Balance.Available) // smallest unit
+}
 ```
 
-- Every call takes a `context.Context`. Errors are values that work with `errors.As`.
-- List calls return an iterator over pages, so callers never handle cursors by hand.
-- Webhook verification uses `crypto/hmac` and `hmac.Equal`.
+## Send money once
 
-## What it will cover
+`Transfers.Send` resends with the same `UniqueReference` when an answer is lost, so it cannot pay twice.
 
-**First release** (the calls the corridor tester and the example apps already make against the sandbox, plus a few more from the reference):
+```go
+transfer, err := client.Transfers.Send(ctx, &nuvion.TransferParams{
+	AccountID:       accountID,
+	CounterpartyID:  counterpartyID,
+	PaymentDetailID: paymentDetailID,
+	Amount:          10000, // 100.00
+	Currency:        "GBP",
+	PaymentType:     "bank-transfer",
+	Narration:       "Invoice 1042",
+	UniqueReference: "invoice-1042", // save it before calling
+})
 
-| Area | Endpoints |
-|---|---|
-| Accounts | create, get, list, update, statements |
-| Account details | create, list, get |
-| Counterparties | create, get, list, update |
-| Payment details | create, get, update |
-| FX quotes | create, get |
-| Transfers | create (bank, mobile money, stablecoin, book), get, list |
-| Funding sessions | create, get, list, update |
-| Entities | get, list, create and update (individual and business) |
-| Bank codes | get by country |
-| Webhooks | create, list, get, update, delete, logs, signature verification |
+var refused *nuvion.APIError
+var unknown *nuvion.TransferOutcomeUnknownError
+switch {
+case errors.As(err, &unknown):
+	// Send again later with the same UniqueReference, never a new one.
+case errors.As(err, &refused):
+	log.Println(refused.Type, refused.Message, refused.RequestID)
+case err == nil:
+	log.Println(transfer.ID, transfer.Status) // it may already be "failed"
+}
+```
 
-Entity updates and the Interac funding session update are documented but have not been exercised in the sandbox, so they ship as untested until they are.
+## Webhooks
 
-**Later:** cards, payment intents and refunds, capital, business categories.
+```go
+body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // the raw bytes
+// ...
+event, err := nuvion.VerifyWebhook(body, r.Header, os.Getenv("NUVION_WEBHOOK_SECRET"))
+// ...
+record, err := client.RetrieveEventRecord(r.Context(), event) // act on this, not the event body
+```
 
-## The rules every Nuvion SDK follows
+## What it covers
 
-These come from the [Nuvion docs](https://docs.nuvion.co) and from testing against the sandbox. They keep the SDKs consistent, so what you learn in one carries to the others.
+`Accounts`, `AccountDetails`, `Counterparties`, `PaymentDetails`, `FXQuotes`, `Transfers`, `FundingSessions`,
+`Entities`, `BankCodes`, `RFIs`, `Documents`, `Cards`, `CardFundingAccount`, `BusinessCategories`, `Webhooks`.
+`client.Request` reaches anything else, and reads fields the record types leave out.
 
-1. **Environment is explicit.** The sandbox host is `https://api.nuvion.dev` and production is `https://api.nuvion.co`. Both use keys that start with `nv_live_`, so the key does not say which one it is for. There is no default environment.
-2. **Secret keys only.** Requests send `Authorization: Bearer <secret key>`. A publishable key (`_pk_`) is refused by the API with `401 error_auth_credentials_invalid`, so the SDK rejects it before sending and says why.
-3. **Amounts are integers** in the smallest currency unit. `10000` is 100.00 in a two-decimal currency. Never a float.
-4. **One response shape.** Responses carry `status`, `message` and `data`. List calls return records under `data.data` and cursors under `data.meta.pagination`, with `limit` from 1 to 100 (default 20).
-5. **One error shape.** An API error becomes a typed error holding the HTTP status, `type` (such as `error_transfer_insufficient_funds`), `message`, any `validations`, and the `x-request-id` response header, so a failed call can be traced with Nuvion.
-6. **Money never moves twice.** The SDK never retries a request that creates a transfer or funding session. Reads and rate limit responses may be retried with backoff. A transfer's `unique_reference` is the only idempotency control, and reusing one returns `409 error_duplicate_resource`. Creating counterparties is not deduplicated, so a retry would create a second one.
-7. **Child entities.** Pass `entity_id` to act for a direct child: in the query string for reads and in the body for writes.
-8. **Versions are optional.** Without an `X-API-Version` header, requests use the latest version (`2026-02-06` today). The SDK lets callers pin one.
-9. **Webhooks are verified on the raw body.** Nuvion signs `{timestamp}.{raw body}` with HMAC-SHA256, using the whole secret including its `nv_wsk_` prefix. The digest is lowercase hex in `x-nuvion-event-signature`, with no prefix, and the timestamp is the exact `x-nuvion-event-timestamp` string. Comparison is constant time, and old timestamps are rejected within a tolerance the caller can set. A valid signature proves the sender, not that the event is current, so the SDK also offers a helper to fetch the record before acting.
-10. **Nothing secret in logs.** Keys, webhook secrets and card numbers are never logged or put in error messages.
-11. **Everything is tested against the sandbox**, and every example in the README is run.
+- Reads are retried on 408, 429, 5xx and network failures. Writes are sent once.
+- Amounts are integers in the smallest currency unit; anything else is refused before sending.
+- Lists: `All` is an iterator over every page.
 
-## Other Nuvion SDKs and tools
+## Tests
 
-| Repository | Language |
-|---|---|
-| `nuvion-node` | TypeScript |
-| `nuvion-php` | PHP |
-| `nuvion-rust` | Rust |
-| `nuvion-python` | Python |
+```sh
+go test ./...
+NUVION_API_KEY=<sandbox secret key> go run ./internal/smoke
+```
 
-Also: the [corridor tester](https://corridors.umoh.name.ng), which runs each rail in the sandbox and shows every request and response, and the [Nuvion documentation](https://docs.nuvion.co).
-
-## Plan
-
-- [ ] Write the typed client core: auth, environments, errors, request IDs, pagination, retries for reads
-- [ ] First release endpoints, each checked against the sandbox
-- [ ] Webhook verification, with tests built from real signed events
-- [ ] README examples that run, and a changelog
-- [ ] Publish a tagged release
-
-## Disclaimer
-
-This is an independent project and not an official Nuvion product. Do not use it with production money until a release says it is ready. The licence will be added with the first release.
+Not exercised against the sandbox: entity create and update, submit for review, document upload, RFI respond, card
+writes, the card funding account and the Interac funding session update.
